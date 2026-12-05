@@ -1875,6 +1875,7 @@ def _nws_build_daily(forecast_payload, forecast_units):
                 bucket["windSpeed"] is None or wind_speed > bucket["windSpeed"]
             ):
                 bucket["windSpeed"] = wind_speed
+                bucket["windBearing"] = _nws_parse_wind_direction(p.get("windDirection"))
             if wind_gust is not None and (
                 bucket["windGust"] is None or wind_gust > bucket["windGust"]
             ):
@@ -2055,7 +2056,7 @@ def _unit_switch_station_observation_meta(obs_name, value_helper, decimals=None)
     kind = _unit_switch_kind_for_observation(obs_name, value_helper)
     selector = _unit_switch_selector(obs_name)
     raw_value = _unit_switch_raw_from_value_helper(value_helper)
-    if selector is None or raw_value is None:
+    if selector is None:
         return None
     if obs_group == "group_time":
         return {
@@ -2404,6 +2405,48 @@ def _openmeteo_weather_to_icon_summary(code, is_daytime=True):
         return ("Thunderstorm", "thunderstorm")
 
     return ("Unknown", "unknown")
+
+
+def _localize_openmeteo_summaries(payload, label_dict):
+    """Localize normalized Open-Meteo rows in place; return whether any changed."""
+    if not isinstance(payload, dict) or payload.get("provider") != "open-meteo":
+        return False
+
+    # WMO codes mapped to the existing localized condition/intensity labels.
+    coded_weather = {
+        0: "::CL", 1: "::FW", 2: "::SC", 3: "::OV",
+        45: "::F", 48: "::ZF",
+        51: ":L:L", 53: "::L", 55: ":H:L",
+        56: ":L:ZL", 57: ":H:ZL",
+        61: ":L:R", 63: "::R", 65: ":H:R",
+        66: ":L:ZR", 67: ":H:ZR",
+        71: ":L:S", 73: "::S", 75: ":H:S", 77: "::S",
+        80: ":L:RW", 81: "::RW", 82: ":VH:RW",
+        85: ":L:SW", 86: ":H:SW",
+        95: "::T", 96: "::T", 99: "::T",
+    }
+    summaries = {
+        code: _aeris_coded_weather(coded, label_dict)
+        for code, coded in coded_weather.items()
+    }
+    for code, intensity in ((96, "L"), (99, "H")):
+        summaries[code] += " / " + _aeris_coded_weather(
+            ":%s:A" % intensity, label_dict
+        )
+
+    changed = False
+    for key in ("current", "hourly", "threeHourly", "daily"):
+        rows = payload.get(key) or []
+        if isinstance(rows, dict):
+            rows = [rows]
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            summary = summaries.get(_safe_float(row.get("weatherCode")))
+            if summary and row.get("summary") != summary:
+                row["summary"] = summary
+                changed = True
+    return changed
 
 
 def _aqi_category_from_us_aqi(aqi_value):
@@ -2961,6 +3004,19 @@ def _fetch_openmeteo_aqi_payload(latitude, longitude, aqi_scale="us"):
     )
     aqi_raw = _http_get_json(aqi_url, headers=HTTP_HEADERS["OPEN_METEO"])
     return _openmeteo_air_quality_to_aeris_payload(aqi_raw, aqi_scale=aqi_scale)
+
+
+def _xweather_aqi_place(latitude, longitude, forecast_place):
+    """Return the Xweather place to use for the airquality endpoint.
+
+    The airquality endpoint accepts coordinates, place names and postal codes,
+    but returns warn_no_data for PWS station IDs (PWS_<id>). Those, and an
+    empty forecast_place, fall back to the [Station] coordinates.
+    """
+    place = str(forecast_place or "").strip()
+    if not place or place.upper().startswith("PWS_"):
+        return f"{latitude},{longitude}"
+    return place
 
 
 def _fetch_xweather_aqi_payload(
@@ -6903,7 +6959,11 @@ class getData(SearchList):
                             )
                     elif standalone_provider == "aeris":
                         standalone_aqi_payload = _fetch_xweather_aqi_payload(
-                            extras_dict.get("forecast_place", ""),
+                            _xweather_aqi_place(
+                                config_dict["Station"].get("latitude"),
+                                config_dict["Station"].get("longitude"),
+                                extras_dict.get("forecast_place", ""),
+                            ),
                             extras_dict.get("forecast_api_id", ""),
                             extras_dict.get("forecast_api_secret", ""),
                             aqi_scale=aqi_scale,
@@ -7092,7 +7152,7 @@ class getData(SearchList):
 
                     try:
                         aqi_payload = _fetch_xweather_aqi_payload(
-                            forecast_place,
+                            _xweather_aqi_place(latitude, longitude, forecast_place),
                             forecast_api_id,
                             forecast_api_secret,
                             aqi_scale=aqi_scale,
@@ -7552,6 +7612,7 @@ class getData(SearchList):
                                 normalized = _openmeteo_transform_to_belch(
                                     om_raw, forecast_units
                                 )
+                                _localize_openmeteo_summaries(normalized, label_dict)
                                 (
                                     normalized["alerts"],
                                     alert_provider,
@@ -7603,6 +7664,13 @@ class getData(SearchList):
 
                     if not openmeteo_forecast_failed:
                         try:
+                            # Apply language/label changes to both caches without
+                            # changing their data timestamps or fetching again.
+                            for cache_file in (forecast_file, current_conditions_file):
+                                with open(cache_file, "r", encoding="utf-8") as rf:
+                                    cached = json.load(rf)
+                                if _localize_openmeteo_summaries(cached, label_dict):
+                                    _write_json_file(cache_file, cached)
                             (
                                 current_obs_icon,
                                 current_obs_summary,
